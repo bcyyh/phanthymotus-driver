@@ -122,3 +122,18 @@ A canvas or Solution that switched lamps through `device` fails with
 `Unsupported device action: lights` after upgrading; replace that step with the
 standalone `lights` card. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
+
+## 导航控制（`navigation`，仅 M20 Pro）
+
+仅在 `model_variant: pro` 时注册 `navigation` 执行卡，声明 `x-is-dangerous: true`
+与共享资源 `x-resource: ["base", "map"]`。该卡基于设备当前已加载地图，封装 M20 Pro
+原生 `basic_server` 导航指令（`1003/1`、`1004/1`、`1007/1`、`2101/1`），不负责建图，
+也不越权接管 `motion` 速度流或 `motion_info` / `motion_events` 遥测。
+
+- **画布默认安全与操作**：
+  - `check`（默认只读，无参）：检查本地前置条件（`goal_ready`、`goal_blockers`、`localize_ready`、`localize_blockers`、`active_task`、`motion_state_name`），不发送任何硬件指令；MCP `info` 返回相同信息。
+  - `status`（`1007/1`，无参）：只读查询导航任务状态，保留原始 `PatrolDevice` 回包；仅在识别到明确的完成状态时才置 `arrival_confirmed: true`，识别到 `completed`/`cancelled`/`failed`/`idle` 时自动清除本地活跃任务锁。
+  - `cancel`（`1004/1`，无参）：无需 `confirm`，一键取消当前导航任务；收到零错误码 `acknowledged` 时清除本地 `active_task`。卡片生命周期 `stop` 仅返回 `idle`，不会静默下发 `1004/1`。
+  - `goal`（`1003/1`）：暴露全部参数（`x`、`y`、`z`、`yaw`、`map_id`、`point_type`、`gait`、`speed`、`reverse`、`avoid_obstacles`、`autonomous`、`confirm`），强制要求布尔 `confirm=true`，严格校验有限数与取值范围，拒绝在活跃速度流、未结束任务或新鲜非站立姿态（`lie`/`damping`/`soft_estop`）下写入；写入应答始终标记 `arrival_confirmed: false` 与 `physical_state_confirmed: false`。
+  - `localize`（`2101/1`）：按地图坐标初始化/重置定位（`x`、`y`、`z`、`yaw`、`confirm`），强制要求布尔 `confirm=true`，并要求无活跃导航任务、无活跃速度流且机器人实测静止。
+- **应答分类与验证边界**：写入与查询统一分类为 `acknowledged`（仅显式零 `ErrorCode`）、`rejected`、`unconfirmed`、`invalid_reply`、`disabled` 或 `status_unavailable`，并在结果开头给出中文 `message`。单测中的正向应答按文档 `PatrolDevice` 结构构造，真实 M20 Pro 的 `1003/1`、`1004/1`、`1007/1`、`2101/1` 固件回包与 `AngleYaw`/`Yaw` 单位仍待现场实机验真。

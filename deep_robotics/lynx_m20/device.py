@@ -17,6 +17,7 @@ from common.vendor_runtime import action_schema, jsonable, tool
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
+MOTION_STATE_NAMES = {code: name for name, code in MOTION_STATES.items()}
 STREAM_STALE_AFTER_S = 3.0
 MAX_LIDAR_POINTS = 10000
 LIDAR_CARDS = ("lidar", "lidar_rear")
@@ -427,11 +428,15 @@ class M20Nodes:
     def motion_summary(self):
         with self.lock:
             info = self.values.get("motion_info", {})
+            received_at = self._received_at.get("motion_info")
         data = info.get("data", {}) if isinstance(info, dict) else {}
+        age_s = max(0.0, time.monotonic() - received_at) if received_at is not None else None
         return {
             "state": data.get("motion_state", {}).get("state"),
             "gait": data.get("gait_state", {}).get("gait"),
             "vel_x": data.get("vel_x"), "vel_y": data.get("vel_y"), "vel_yaw": data.get("vel_yaw"),
+            "age_s": None if age_s is None else round(age_s, 3),
+            "fresh": age_s is not None and age_s <= STREAM_STALE_AFTER_S,
         }
 
     def snapshot(self):
@@ -675,7 +680,7 @@ class M20ChargePlugin:
 LIGHT_SWITCHES = {"off": False, "on": True}
 
 
-def _light_reply(reply: object) -> dict:
+def _native_reply(reply: object) -> dict:
     """Preserve the native envelope. Only explicit zero ErrorCode acknowledges."""
     if not isinstance(reply, dict):
         return {"state": "invalid_reply"}
@@ -701,17 +706,20 @@ def _light_reply(reply: object) -> dict:
     return {**result, "state": "acknowledged"}
 
 
-def _send_lights(native, front: bool, rear: bool) -> dict:
+def _send_native_command(native, cmd_type: int, command: int, items: dict | None = None) -> dict:
     try:
-        reply = native.request(1101, 2, {"Front": int(front), "Back": int(rear)})
+        reply = native.request(cmd_type, command) if items is None else native.request(cmd_type, command, items)
     except TimeoutError:
-        result = {"state": "unconfirmed", "reason": "reply_timeout"}
+        return {"state": "unconfirmed", "reason": "reply_timeout"}
     except OSError:
-        result = {"state": "unconfirmed", "reason": "transport_error"}
+        return {"state": "unconfirmed", "reason": "transport_error"}
     except ValueError:
-        result = {"state": "invalid_reply"}
-    else:
-        result = _light_reply(reply)
+        return {"state": "invalid_reply"}
+    return _native_reply(reply)
+
+
+def _send_lights(native, front: bool, rear: bool) -> dict:
+    result = _send_native_command(native, 1101, 2, {"Front": int(front), "Back": int(rear)})
     return {
         **result,
         "requested_front": front,
@@ -793,25 +801,433 @@ class M20DevicePlugin:
         return self.nodes.native.request(1101, 6, items)
 
 
+NAV_GAITS = {"agile_flat": "敏捷平地（agile_flat）", "agile_stairs": "敏捷楼梯（agile_stairs）"}
+NAV_POINT_TYPES = {1: "1（默认目标点）", 0: "0", 2: "2", 3: "3", 4: "4"}
+NAV_SPEEDS = {0: "0 - 低速（默认）", 1: "1 - 中速", 2: "2 - 高速"}
+NAV_MOVING_EPS = 0.05
+NAV_NON_STANDING_STATES = {MOTION_STATES["soft_estop"], MOTION_STATES["damping"], MOTION_STATES["lie"]}
+NAV_ACTIONS = {
+    "check": ([], "检查导航条件（只读）"),
+    "status": ([], "查询导航任务状态"),
+    "cancel": ([], "取消当前导航任务"),
+    "goal": (
+        ["x", "y", "z", "yaw", "map_id", "point_type", "gait", "speed", "reverse", "avoid_obstacles", "autonomous", "confirm"],
+        "前往当前已加载地图中的目标点（需显式确认）",
+    ),
+    "localize": (["x", "y", "z", "yaw", "confirm"], "按地图坐标初始化/重置定位（需显式确认）"),
+}
+NAV_TERMINAL_STATES = {"completed", "cancelled", "failed", "idle"}
+
+
+def _nav_choices(labels: dict, description: str) -> dict:
+    default = next(iter(labels))
+    value_type = "boolean" if isinstance(default, bool) else ("integer" if type(default) is int else "string")
+    return {
+        "type": value_type,
+        "description": description,
+        "enum": list(labels),
+        "default": default,
+        "oneOf": [{"const": key, "title": title} for key, title in labels.items()],
+    }
+
+
+def _nav_reply_message(label: str, result: dict) -> str:
+    state = result["state"]
+    if state == "acknowledged":
+        return f"控制服务已应答「{label}」。"
+    if state == "rejected":
+        return f"控制服务拒绝了「{label}」，错误码 {result['vendor_error_code']}。"
+    if state == "disabled":
+        return f"未启用 basic_server，未发送「{label}」。"
+    reason = {
+        "reply_timeout": "应答超时",
+        "transport_error": "通信异常",
+        "missing_result": "未返回执行结果",
+    }.get(result.get("reason"), "应答格式异常")
+    return f"「{label}」{reason}，请先查询任务状态确认现场情况。"
+
+
+def _nav_write_reply(result: dict, message: str, **fields) -> dict:
+    response = {
+        "state": result["state"],
+        "message": message,
+        **fields,
+        "arrival_confirmed": False,
+        "physical_state_confirmed": False,
+    }
+    for key, value in result.items():
+        response.setdefault(key, value)
+    return response
+
+
+def _parse_nav_task_state(items: dict) -> tuple[str, object]:
+    nav_status = items.get("NavStatus")
+    nav_status = nav_status if isinstance(nav_status, dict) else {}
+    raw = next(
+        (
+            value
+            for value in (
+                nav_status.get("Status"),
+                items.get("NavigationState"),
+                items.get("NavState"),
+                items.get("TaskState"),
+                items.get("Status"),
+                items.get("State"),
+            )
+            if value is not None
+        ),
+        None,
+    )
+    if raw is None or isinstance(raw, bool):
+        return "unknown", raw
+    token = str(raw).strip().lower()
+    if token in {"completed", "complete", "arrived", "success", "succeeded", "done"}:
+        return "completed", raw
+    if token in {"cancelled", "canceled", "cancel"}:
+        return "cancelled", raw
+    if token in {"failed", "failure", "error", "aborted"}:
+        return "failed", raw
+    if token in {"running", "in_progress", "navigating", "moving", "active"}:
+        return "running", raw
+    if token in {"idle", "none", "standby"}:
+        return "idle", raw
+    return "unknown", raw
+
+
 class M20ProNavigationPlugin:
-    def __init__(self, nodes): self.nodes = nodes
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self._task_lock = threading.Lock()
+        self._active_task = None
+
     def get_tool(self):
-        return tool("navigation", "actuator", "仅 M20 Pro：原生单点导航、取消、状态与定位初始化", action_schema(
-            {"goal": (["x", "y", "yaw"], "下发单点导航"), "cancel": ([], "取消任务"), "status": ([], "查询任务状态"), "localize": (["x", "y", "yaw"], "初始化定位")},
-            {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "yaw": {"type": "number"}, "point_type": {"type": "integer"}, "gait": {"type": "string", "enum": ["agile_flat", "agile_stairs"]}, "speed": {"type": "integer", "minimum": 0, "maximum": 2}, "reverse": {"type": "boolean"}, "avoid_obstacles": {"type": "boolean"}, "autonomous": {"type": "boolean"}},
-        ))
-    def start(self): pass
-    def stop(self): pass
+        schema = action_schema(
+            NAV_ACTIONS,
+            {
+                "x": {"type": "number", "description": "目标点 X 坐标（米，地图坐标系）"},
+                "y": {"type": "number", "description": "目标点 Y 坐标（米，地图坐标系）"},
+                "z": {"type": "number", "default": 0, "description": "目标点 Z 高度（米，留空为 0）"},
+                "yaw": {"type": "number", "default": 0, "description": "目标朝向角（按 M20 原生协议 AngleYaw/Yaw 字段透传，真机单位待现场确认）"},
+                "map_id": {"type": "integer", "minimum": 0, "default": 0, "description": "地图编号 MapID（非负整数，留空为 0）"},
+                "point_type": _nav_choices(NAV_POINT_TYPES, "目标点类型 PointInfo（0–4，默认 1）"),
+                "gait": _nav_choices(NAV_GAITS, "导航步态"),
+                "speed": _nav_choices(NAV_SPEEDS, "导航速度档位（0–2）"),
+                "reverse": _nav_choices({False: "正向行走（默认）", True: "倒退行走"}, "行进方向 Manner"),
+                "avoid_obstacles": _nav_choices({True: "开启避障（默认）", False: "关闭避障"}, "避障开关 ObsMode"),
+                "autonomous": _nav_choices({True: "自主导航（默认）", False: "非自主模式"}, "导航模式 NavMode"),
+                "confirm": _nav_choices(
+                    {False: "暂不执行", True: "确认执行导航或定位写入"},
+                    "请先确认地图、定位与周围环境安全，再执行目标导航或定位初始化",
+                ),
+            },
+        )
+        schema["properties"]["action"] = _nav_choices(
+            {key: title for key, (_, title) in NAV_ACTIONS.items()},
+            "选择要执行的导航操作",
+        )
+        schema["x-is-dangerous"] = True
+        schema["x-resource"] = ["base", "map"]
+        return tool(
+            "navigation",
+            "actuator",
+            "仅 M20 Pro：基于设备已加载地图的单点导航、任务状态查询、取消与定位初始化（不负责建图）；目标导航与定位初始化需显式 confirm=true",
+            schema,
+        )
+
+    def start(self):
+        pass
+
+    def stop(self):
+        # Card lifecycle stop must not silently issue a native cancel command (1004/1).
+        pass
+
+    def _motion_snapshot(self) -> dict:
+        summary = getattr(self.nodes, "motion_summary", None)
+        motion = summary() if callable(summary) else None
+        return motion if isinstance(motion, dict) else {}
+
+    @staticmethod
+    def _is_motion_fresh(motion: dict) -> bool:
+        if motion.get("fresh") is not True:
+            return False
+        age = motion.get("age_s")
+        if age is None:
+            return True
+        return type(age) in (int, float) and math.isfinite(age) and 0 <= age <= STREAM_STALE_AFTER_S
+
+    @classmethod
+    def _measured_moving(cls, motion: dict) -> bool:
+        if not cls._is_motion_fresh(motion):
+            return False
+        for axis in ("vel_x", "vel_y", "vel_yaw"):
+            value = motion.get(axis)
+            if type(value) in (int, float) and math.isfinite(value) and abs(value) > NAV_MOVING_EPS:
+                return True
+        return False
+
+    def _readiness_locked(self) -> dict:
+        motion = self._motion_snapshot()
+        state = motion.get("state")
+        name = MOTION_STATE_NAMES.get(state, "unknown") if type(state) is int else "unknown"
+        fresh = self._is_motion_fresh(motion)
+        motion_active = isinstance(getattr(self.nodes, "_active_motion", None), dict)
+        measured_moving = self._measured_moving(motion)
+        native_disabled = getattr(self.nodes.native, "enabled", True) is False
+        active = dict(self._active_task) if self._active_task else None
+
+        goal_blockers = {}
+        localize_blockers = {}
+        if native_disabled:
+            msg = "请先启用 basic_server。"
+            goal_blockers["disabled"] = msg
+            localize_blockers["disabled"] = msg
+        if active:
+            msg = "当前存在未结束的导航任务，请先查询任务状态或取消任务。"
+            goal_blockers["task_in_progress"] = msg
+            localize_blockers["task_in_progress"] = msg
+        if motion_active:
+            msg = "底盘仍在接收速度指令，请先停止运动。"
+            goal_blockers["chassis_motion_active"] = msg
+            localize_blockers["chassis_motion_active"] = msg
+        if measured_moving:
+            localize_blockers["robot_moving"] = "检测到机器人仍在移动，请等待静止后再初始化定位。"
+        if fresh and type(state) is int and state in NAV_NON_STANDING_STATES:
+            goal_blockers["robot_not_standing"] = f"机器人当前处于 {name} 状态，请先站立后再下发导航目标。"
+
+        message = "".join(goal_blockers.values()) or "导航本地前置检查通过；下发目标前请确认地图、定位与现场环境安全。"
+        return {
+            "message": message,
+            "goal_ready": not goal_blockers,
+            "goal_blockers": list(goal_blockers),
+            "localize_ready": not localize_blockers,
+            "localize_blockers": list(localize_blockers),
+            "active_task": active,
+            "chassis_motion_active": motion_active,
+            "measured_moving": measured_moving,
+            "motion_state": state,
+            "motion_state_name": name,
+            "motion_fresh": fresh,
+            "motion_age_s": _state_json_value(motion.get("age_s")),
+        }
+
+    @staticmethod
+    def _require_finite(args: dict, key: str, *, default=None) -> float:
+        raw = args.get(key)
+        if raw in (None, "") and default is not None:
+            return float(default)
+        if type(raw) not in (int, float) or not math.isfinite(raw):
+            raise ValueError(f"navigation.{key} must be a finite number")
+        return float(raw)
+
+    @staticmethod
+    def _parse_int_option(args: dict, key: str, default: int, *, minimum: int, maximum: int | None = None) -> int:
+        raw = args.get(key)
+        if raw in (None, ""):
+            return default
+        if type(raw) is not int or raw < minimum or (maximum is not None and raw > maximum):
+            bound = f"[{minimum}, {maximum}]" if maximum is not None else f">= {minimum}"
+            raise ValueError(f"navigation.{key} must be an integer {bound}")
+        return raw
+
+    @staticmethod
+    def _parse_bool_option(args: dict, key: str, default: bool) -> bool:
+        raw = args.get(key)
+        if raw in (None, ""):
+            return default
+        if type(raw) is not bool:
+            raise ValueError(f"navigation.{key} must be a boolean")
+        return raw
+
     def dispatch(self, action, args):
-        if action in ("start", "info"): return {"state": "ready"}
-        if action == "stop": return {"state": "idle"}
-        if action == "cancel": return self.nodes.native.request(1004, 1)
-        if action == "status": return self.nodes.native.request(1007, 1)
-        if action == "localize": return self.nodes.native.request(2101, 1, {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "Yaw": args["yaw"]})
-        if action != "goal":
-            raise ValueError(f"Unsupported navigation action: {action}")
-        items = {"Value": 0, "MapID": 0, "PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "AngleYaw": args["yaw"], "PointInfo": args.get("point_type", 1), "Gait": GAITS[args.get("gait", "agile_flat")], "Speed": args.get("speed", 0), "Manner": int(bool(args.get("reverse", False))), "ObsMode": 0 if args.get("avoid_obstacles", True) else 1, "NavMode": int(bool(args.get("autonomous", True)))}
-        return self.nodes.native.request(1003, 1, items)
+        if action == "start":
+            return {"state": "ready"}
+        if action in ("info", "check"):
+            with self._task_lock:
+                return {"state": "ready", **self._readiness_locked()}
+        if action == "stop":
+            self.stop()
+            return {"state": "idle"}
+        if action == "status":
+            return self._status()
+        if action == "cancel":
+            return self._cancel()
+        if action == "localize":
+            return self._localize(args)
+        if action == "goal":
+            return self._goal(args)
+        raise ValueError(f"Unsupported navigation action: {action}")
+
+    def _status(self):
+        with self._task_lock:
+            active_before = dict(self._active_task) if self._active_task else None
+
+            def unavailable(message: str, **extra) -> dict:
+                return {
+                    "state": "status_unavailable",
+                    "message": message,
+                    **extra,
+                    "task_state": "unknown",
+                    "arrival_confirmed": False,
+                    "physical_state_confirmed": False,
+                    "active_task": active_before,
+                }
+
+            try:
+                reply = self.nodes.native.request(1007, 1)
+            except TimeoutError:
+                return unavailable("查询导航任务状态超时，请在通信恢复后重试。", reason="reply_timeout")
+            except OSError:
+                return unavailable("查询导航任务状态失败，请检查与 basic_server 的连接。", reason="transport_error")
+            except ValueError:
+                return unavailable("导航任务状态应答格式异常，请重新查询。", reason="invalid_reply")
+
+            result = _native_reply(reply)
+            if result["state"] == "disabled":
+                return {
+                    "state": "disabled",
+                    "message": "未启用 basic_server，无法查询导航任务状态。",
+                    "task_state": "unknown",
+                    "arrival_confirmed": False,
+                    "physical_state_confirmed": False,
+                    "active_task": active_before,
+                }
+            if result["state"] == "rejected":
+                code = result["vendor_error_code"]
+                return unavailable(f"导航任务状态查询被拒绝，错误码 {code}。", vendor_error_code=code)
+            if result["state"] == "invalid_reply":
+                return unavailable("导航任务状态应答格式异常，请重新查询。", reason="invalid_reply")
+
+            # A status query may contain task telemetry without an ErrorCode.
+            items = result["PatrolDevice"].get("Items")
+            items = items if isinstance(items, dict) else {}
+            task_state, raw_state = _parse_nav_task_state(items)
+            if task_state in NAV_TERMINAL_STATES and self._active_task is not None:
+                self._active_task = None
+            active_now = dict(self._active_task) if self._active_task else None
+            arrived = task_state == "completed"
+            state_labels = {
+                "completed": "导航任务已确认完成（到达目标）。",
+                "cancelled": "导航任务已取消。",
+                "failed": "导航任务失败或已中止。",
+                "running": "导航任务执行中。",
+                "idle": "当前无正在执行的导航任务。",
+                "unknown": "已收到导航状态应答，但未识别到明确的任务阶段字段；请结合原始回包核对。",
+            }
+            response = {
+                "state": task_state if task_state in NAV_TERMINAL_STATES - {"idle"} else "status",
+                "message": state_labels[task_state],
+                "task_state": task_state,
+                "raw_task_state": raw_state,
+                "arrival_confirmed": arrived,
+                "physical_state_confirmed": arrived,
+                "active_task": active_now,
+            }
+            for key, value in result.items():
+                response.setdefault(key, value)
+            return response
+
+    def _cancel(self):
+        with self._task_lock:
+            result = _send_native_command(self.nodes.native, 1004, 1)
+            cancelled_task = None
+            if result["state"] == "acknowledged" and self._active_task is not None:
+                cancelled_task = dict(self._active_task)
+                self._active_task = None
+            active_now = dict(self._active_task) if self._active_task else None
+        message = _nav_reply_message("取消导航任务", result)
+        if result["state"] == "acknowledged":
+            message += "请通过「查询导航任务状态」确认机器人已停止导航。"
+        extra = {"action": "cancel", "active_task": active_now}
+        if cancelled_task is not None:
+            extra["cancelled_task"] = cancelled_task
+        return _nav_write_reply(result, message, **extra)
+
+    @staticmethod
+    def _nav_blocked(state: str, action: str, message: str, **extra) -> dict:
+        return {"state": state, "message": message, **extra, "action": action,
+                "arrival_confirmed": False, "physical_state_confirmed": False}
+
+    def _localize(self, args):
+        if args.get("confirm") is not True:
+            return self._nav_blocked(
+                "confirmation_required", "localize",
+                "尚未发送「初始化定位」。请确认机器人实际位姿与地图一致，并选择「确认执行导航或定位写入」后再执行。",
+            )
+        x, y = self._require_finite(args, "x"), self._require_finite(args, "y")
+        z, yaw = self._require_finite(args, "z", default=0.0), self._require_finite(args, "yaw", default=0.0)
+
+        with self._task_lock:
+            if self._active_task is not None:
+                return self._nav_blocked(
+                    "task_in_progress", "localize",
+                    "当前存在未结束的导航任务，请先执行「查询导航任务状态」或「取消当前导航任务」后再初始化定位。",
+                    active_task=dict(self._active_task),
+                )
+            readiness = self._readiness_locked()
+            if not readiness["localize_ready"]:
+                reason = readiness["localize_blockers"][0]
+                if reason == "disabled":
+                    return self._nav_blocked("disabled", "localize", "未启用 basic_server，未发送「初始化定位」。")
+                msg = ("底盘仍在接收速度指令，请先停止运动后再初始化定位。"
+                       if reason == "chassis_motion_active"
+                       else "检测到机器人仍在移动，请等待静止后再初始化定位。")
+                return self._nav_blocked("precondition_failed", "localize", msg, reason=reason)
+            result = _send_native_command(self.nodes.native, 2101, 1, {"PosX": x, "PosY": y, "PosZ": z, "Yaw": yaw})
+
+        message = _nav_reply_message("初始化定位", result)
+        if result["state"] == "acknowledged":
+            message += "请在地图或定位状态中核对实际位姿。"
+        return _nav_write_reply(result, message, action="localize", requested_pose={"x": x, "y": y, "z": z, "yaw": yaw})
+
+    def _goal(self, args):
+        if args.get("confirm") is not True:
+            return self._nav_blocked(
+                "confirmation_required", "goal",
+                "尚未发送「单点导航」。请核对目标坐标、地图编号与现场安全，选择「确认执行导航或定位写入」后再执行。",
+            )
+        x, y = self._require_finite(args, "x"), self._require_finite(args, "y")
+        z, yaw = self._require_finite(args, "z", default=0.0), self._require_finite(args, "yaw", default=0.0)
+        map_id = self._parse_int_option(args, "map_id", 0, minimum=0)
+        point_type = self._parse_int_option(args, "point_type", 1, minimum=0, maximum=4)
+        speed = self._parse_int_option(args, "speed", 0, minimum=0, maximum=2)
+        gait = args.get("gait")
+        if gait in (None, ""):
+            gait = "agile_flat"
+        if not isinstance(gait, str) or gait not in NAV_GAITS:
+            raise ValueError("navigation.gait must be one of: agile_flat, agile_stairs")
+        reverse = self._parse_bool_option(args, "reverse", False)
+        avoid_obstacles = self._parse_bool_option(args, "avoid_obstacles", True)
+        autonomous = self._parse_bool_option(args, "autonomous", True)
+
+        with self._task_lock:
+            if self._active_task is not None:
+                return self._nav_blocked(
+                    "task_in_progress", "goal",
+                    "当前存在未结束的导航任务，请先执行「查询导航任务状态」核实完成，或执行「取消当前导航任务」后再下发新目标。",
+                    active_task=dict(self._active_task),
+                )
+            readiness = self._readiness_locked()
+            if not readiness["goal_ready"]:
+                reason = readiness["goal_blockers"][0]
+                if reason == "disabled":
+                    return self._nav_blocked("disabled", "goal", "未启用 basic_server，未发送「单点导航」。")
+                return self._nav_blocked("precondition_failed", "goal", readiness["message"],
+                                         **{k: v for k, v in readiness.items() if k != "message"}, reason=reason)
+            items = {
+                "Value": 0, "MapID": map_id, "PosX": x, "PosY": y, "PosZ": z, "AngleYaw": yaw,
+                "PointInfo": point_type, "Gait": GAITS[gait], "Speed": speed,
+                "Manner": int(reverse), "ObsMode": 0 if avoid_obstacles else 1, "NavMode": int(autonomous),
+            }
+            result = _send_native_command(self.nodes.native, 1003, 1, items)
+            target = {"x": x, "y": y, "z": z, "yaw": yaw, "map_id": map_id}
+            if result["state"] not in ("disabled", "rejected"):
+                self._active_task = {"target": target, "write_state": result["state"]}
+            active_now = dict(self._active_task) if self._active_task else None
+
+        message = _nav_reply_message("单点导航", result)
+        if result["state"] == "acknowledged":
+            message += "仅表示指令已应答（不代表已到达），请通过「查询导航任务状态」跟踪进度。"
+        return _nav_write_reply(result, message, action="goal", requested_target=target, active_task=active_now)
 
 
 def build_plugins(config, namespace, ros2):
